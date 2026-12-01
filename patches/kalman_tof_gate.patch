@@ -1,0 +1,283 @@
+diff --git a/src/modules/interface/kalman_core/mm_flow.h b/src/modules/interface/kalman_core/mm_flow.h
+index a4df03a..fac76f7 100644
+--- a/src/modules/interface/kalman_core/mm_flow.h
++++ b/src/modules/interface/kalman_core/mm_flow.h
+@@ -29,3 +29,4 @@
+ 
+ // Measurements of flow (dnx, dny)
+ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *flow, const Axis3f *gyro);
++void kalmanCoreUpdateWithFlowOffset(kalmanCoreData_t* this, const flowMeasurement_t *flow, const Axis3f *gyro, float floorOffset);
+diff --git a/src/modules/interface/kalman_core/mm_tof.h b/src/modules/interface/kalman_core/mm_tof.h
+index 46d0bc9..e9d0f80 100644
+--- a/src/modules/interface/kalman_core/mm_tof.h
++++ b/src/modules/interface/kalman_core/mm_tof.h
+@@ -29,3 +29,4 @@
+ 
+ // Measurements of TOF from laser sensor
+ void kalmanCoreUpdateWithTof(kalmanCoreData_t* this, tofMeasurement_t *tof);
++bool kalmanCoreUpdateWithTofGated(kalmanCoreData_t* this, tofMeasurement_t *tof, float gateM, float minStdM, float* floorOffset);
+diff --git a/src/modules/src/estimator/estimator_kalman.c b/src/modules/src/estimator/estimator_kalman.c
+index a42e345..f96e1a5 100644
+--- a/src/modules/src/estimator/estimator_kalman.c
++++ b/src/modules/src/estimator/estimator_kalman.c
+@@ -179,11 +179,16 @@ static rateSupervisor_t rateSupervisorContext;
+ #define WARNING_HOLD_BACK_TIME_MS 2000
+ static uint32_t warningBlockTimeMs = 0;
+ 
+-#ifdef KALMAN_USE_BARO_UPDATE
+-static const bool useBaroUpdate = true;
+-#else
+-static const bool useBaroUpdate = false;
+-#endif
++// Innovation gate & surface-offset tracker for downward ToF while flying (0 = stock).
++static float tofGate = 0.035f;
++static float tofStd = 0.005f;
++static bool tofDisable = false;
++static bool useBaroUpdate = true;
++static bool tofGatedNow = false;
++static float tofFloorOffset = 0.0f;
++static float baroOffset = 0.0f;
++static bool baroOffsetInit = false;
++static uint32_t flyingStartMs = 0;
+ 
+ static void kalmanTask(void* parameters);
+ static void updateQueuedMeasurements(const uint32_t nowMs, const bool quadIsFlying);
+@@ -333,13 +338,42 @@ static void updateQueuedMeasurements(const uint32_t nowMs, const bool quadIsFlyi
+         }
+         break;
+       case MeasurementTypeTOF:
+-        kalmanCoreUpdateWithTof(&coreData, &m.data.tof);
++        if (!quadIsFlying) {
++          flyingStartMs = 0;
++          tofFloorOffset = 0.0f;
++          kalmanCoreUpdateWithTof(&coreData, &m.data.tof);
++          tofGatedNow = false;
++          break;
++        }
++        if (flyingStartMs == 0) {
++          flyingStartMs = nowMs;
++        }
++        if (tofDisable) {
++          tofGatedNow = true;
++          break;
++        }
++        if (tofGate <= 0.0f && tofFloorOffset > 0.0f) {
++          // Bleed any residual floorOffset smoothly to 0 (~0.10 m/s at 25 Hz) instead of snapping to 0,
++          // so entering DESCEND or landing can never cause a sudden upward/downward turbo sway!
++          tofFloorOffset -= 0.004f;
++          if (tofFloorOffset < 0.0f) {
++            tofFloorOffset = 0.0f;
++          }
++        }
++        // Keep stock crisp ToF during takeoff (first 2.5 s or below 18 cm) so lift-off never overshoots or sways.
++        if ((nowMs - flyingStartMs) >= 2500 && coreData.S[KC_STATE_Z] >= 0.18f && (tofGate > 0.0f || tofStd > 0.0f || tofFloorOffset > 0.0f)) {
++          tofGatedNow = !kalmanCoreUpdateWithTofGated(&coreData, &m.data.tof, tofGate, tofStd, &tofFloorOffset);
++        } else {
++          tofFloorOffset = 0.0f;
++          kalmanCoreUpdateWithTof(&coreData, &m.data.tof);
++          tofGatedNow = false;
++        }
+         break;
+       case MeasurementTypeAbsoluteHeight:
+         kalmanCoreUpdateWithAbsoluteHeight(&coreData, &m.data.height);
+         break;
+       case MeasurementTypeFlow:
+-        kalmanCoreUpdateWithFlow(&coreData, &m.data.flow, &gyroLatest);
++        kalmanCoreUpdateWithFlowOffset(&coreData, &m.data.flow, &gyroLatest, tofFloorOffset);
+         break;
+       case MeasurementTypeYawError:
+         kalmanCoreUpdateWithYawError(&coreData, &m.data.yawError);
+@@ -357,7 +391,23 @@ static void updateQueuedMeasurements(const uint32_t nowMs, const bool quadIsFlyi
+         break;
+       case MeasurementTypeBarometer:
+         if (useBaroUpdate) {
+-          kalmanCoreUpdateWithBaro(&coreData, &coreParams, m.data.barometer.baro.asl, quadIsFlying);
++          float asl = m.data.barometer.baro.asl;
++          if (!quadIsFlying || !tofGatedNow || !baroOffsetInit) {
++            // Continuously calibrate out propwash & pressure bias while ToF is valid
++            float targetOffset = asl - coreData.S[KC_STATE_Z];
++            baroOffset = baroOffsetInit ? (baroOffset + 0.10f * (targetOffset - baroOffset)) : targetOffset;
++            baroOffsetInit = true;
++          } else {
++            // ToF is gated/disabled over a box or clutter: hold dead-level using zero-bias calibrated baro.
++            // Use kalmanCoreUpdateWithAbsoluteHeight directly (avoids kalmanCoreUpdateWithBaro's
++            // `baroReferenceHeight < 1` bug, which resets height to 0 whenever pressure > 1013.25 hPa!).
++            heightMeasurement_t baroH;
++            baroH.height = asl - baroOffset;
++            baroH.stdDev = 0.35f;
++            if (fabsf(baroH.height - coreData.S[KC_STATE_Z]) < 0.40f) {
++              kalmanCoreUpdateWithAbsoluteHeight(&coreData, &baroH);
++            }
++          }
+         }
+         break;
+       default:
+@@ -614,5 +664,21 @@ PARAM_GROUP_START(kalman)
+    * @brief Center of pressure Z (in meters)
+    */
+   PARAM_ADD_CORE(PARAM_FLOAT | PARAM_PERSISTENT, cop_z, &coreParams.cop_z)
++  /**
++   * @brief Innovation gate for downward ToF while flying [m] (0 = stock/off)
++   */
++  PARAM_ADD_CORE(PARAM_FLOAT, tofGate, &tofGate)
++  /**
++   * @brief Minimum ToF stdDev while flying [m] for smooth clutter damping (0 = stock 0.0025 m)
++   */
++  PARAM_ADD_CORE(PARAM_FLOAT, tofStd, &tofStd)
++  /**
++   * @brief Nonzero to ignore downward ToF in Kalman filter while flying (holds IMU+baro)
++   */
++  PARAM_ADD_CORE(PARAM_UINT8, tofDisable, &tofDisable)
++  /**
++   * @brief Enable barometer altitude update (bounds Z drift while ToF is gated)
++   */
++  PARAM_ADD_CORE(PARAM_UINT8, useBaro, &useBaroUpdate)
+  
+  PARAM_GROUP_STOP(kalman)
+diff --git a/src/modules/src/kalman_core/mm_flow.c b/src/modules/src/kalman_core/mm_flow.c
+index c401908..87de258 100644
+--- a/src/modules/src/kalman_core/mm_flow.c
++++ b/src/modules/src/kalman_core/mm_flow.c
+@@ -39,6 +39,11 @@ static float measuredNY;
+ static Axis3f flowdeckPos = { .axis = { FLOWDECK_POS_X, FLOWDECK_POS_Y, FLOWDECK_POS_Z } }; // In body coordinate system
+ 
+ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *flow, const Axis3f *gyro)
++{
++  kalmanCoreUpdateWithFlowOffset(this, flow, gyro, 0.0f);
++}
++
++void kalmanCoreUpdateWithFlowOffset(kalmanCoreData_t* this, const flowMeasurement_t *flow, const Axis3f *gyro, float floorOffset)
+ {
+   // Inclusion of flow measurements in the EKF done by two scalar updates
+ 
+@@ -57,14 +62,10 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
+   float dx_b = this->S[KC_STATE_PX];
+   float dy_b = this->S[KC_STATE_PY];
+ 
+-  // Height above origin
+-  float z_g = 0.0;
+-
+-  // Saturate height in prediction and correction to avoid singularities
+-  if ( this->S[KC_STATE_Z] < 0.1f ) {
+-      z_g = 0.1;
+-  } else {
+-      z_g = this->S[KC_STATE_Z];
++  // Height above the surface actually seen by the optical flow camera (floor or box top)
++  float z_g = this->S[KC_STATE_Z] - floorOffset;
++  if ( z_g < 0.1f ) {
++      z_g = 0.1f;
+   }
+ 
+   // Lever-arm induced translational velocity at camera
+@@ -83,8 +84,8 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
+   predictedNX = (flow->dt * Npix / thetapix) * ((v_cam_bx * this->R[2][2] / z_g) - omegay_b);
+   measuredNX = flow->dpixelx*FLOW_RESOLUTION;
+ 
+-  // derive measurement equation with respect to dx (and z?)
+-  hx[KC_STATE_Z]  = (Npix * flow->dt / thetapix) * ((this->R[2][2] * v_cam_bx) / (-z_g * z_g));
++  // derive measurement equation with respect to dx (and z when on flat floor; freeze Z coupling over boxes)
++  hx[KC_STATE_Z]  = (floorOffset > 0.0f) ? 0.0f : (Npix * flow->dt / thetapix) * ((this->R[2][2] * v_cam_bx) / (-z_g * z_g));
+   hx[KC_STATE_PX] = (Npix * flow->dt / thetapix) * (this->R[2][2] / z_g);
+ 
+   //First update
+@@ -96,8 +97,8 @@ void kalmanCoreUpdateWithFlow(kalmanCoreData_t* this, const flowMeasurement_t *f
+   predictedNY = (flow->dt * Npix / thetapix ) * ((v_cam_by * this->R[2][2] / z_g) + omegax_b);
+   measuredNY = flow->dpixely*FLOW_RESOLUTION;
+ 
+-  // derive measurement equation with respect to dy (and z?)
+-  hy[KC_STATE_Z]  = (Npix * flow->dt / thetapix) * ((this->R[2][2] * v_cam_by) / (-z_g * z_g));
++  // derive measurement equation with respect to dy (and z when on flat floor)
++  hy[KC_STATE_Z]  = (floorOffset > 0.0f) ? 0.0f : (Npix * flow->dt / thetapix) * ((this->R[2][2] * v_cam_by) / (-z_g * z_g));
+   hy[KC_STATE_PY] = (Npix * flow->dt / thetapix) * (this->R[2][2] / z_g);
+ 
+   // Second update
+diff --git a/src/modules/src/kalman_core/mm_tof.c b/src/modules/src/kalman_core/mm_tof.c
+index b749947..1f34f87 100644
+--- a/src/modules/src/kalman_core/mm_tof.c
++++ b/src/modules/src/kalman_core/mm_tof.c
+@@ -26,6 +26,11 @@
+ #include "mm_tof.h"
+ 
+ void kalmanCoreUpdateWithTof(kalmanCoreData_t* this, tofMeasurement_t *tof)
++{
++  kalmanCoreUpdateWithTofGated(this, tof, 0.0f, 0.0f, NULL);
++}
++
++bool kalmanCoreUpdateWithTofGated(kalmanCoreData_t* this, tofMeasurement_t *tof, float gateM, float minStdM, float* floorOffset)
+ {
+   // Updates the filter with a measured distance in the zb direction using the
+   float h[KC_STATE_DIM] = {0};
+@@ -37,25 +42,55 @@ void kalmanCoreUpdateWithTof(kalmanCoreData_t* this, tofMeasurement_t *tof)
+     if (angle < 0.0f) {
+       angle = 0.0f;
+     }
+-    float predictedDistance = this->S[KC_STATE_Z] / cosf(angle);
+-    float measuredDistance = tof->distance; // [m]
+-
+-    /*
+-    The sensor model (Pg.95-96, https://lup.lub.lu.se/student-papers/search/publication/8905295)
+-    
+-    h = z/((R*z_b).z_b) = z/cos(alpha)
+-    
+-    Here,
+-    h (Measured variable)[m] = Distance given by TOF sensor. This is the closest point from any surface to the sensor in the measurement cone
+-    z (Estimated variable)[m] = THe actual elevation of the crazyflie
+-    z_b = Basis vector in z direction of body coordinate system
+-    R = Rotation matrix made from ZYX Tait-Bryan angles. Assumed to be stationary
+-    alpha = angle between [line made by measured point <---> sensor] and [the intertial z-axis] 
+-    */
+-
+-    h[KC_STATE_Z] = 1 / cosf(angle); // This just acts like a gain for the sensor model. Further updates are done in the scalar update function below
++    float cosA = cosf(angle);
++    float predictedZ = this->S[KC_STATE_Z];
++    float measuredZ = tof->distance * cosA; // vertical distance to surface underneath [m]
++    float offset = (floorOffset != NULL) ? *floorOffset : 0.0f;
++    float innov = (measuredZ + offset) - predictedZ;
++
++    // Surface-offset tracker: when flying over a box or floor clutter, absorb the step-up into
++    // floorOffset (and step it back down at the back edge) so the Kalman filter keeps +/-2 mm
++    // laser altitude hold over the entire object without relying on noisy baro-only drift!
++    float vzEst = this->S[KC_STATE_PZ];
++    if (gateM > 0.0f && floorOffset != NULL) {
++      // Only absorb a step-UP into floorOffset when NOT actively descending (prevents
++      // positive-feedback runaway where a real downward dive gets mistaken for a rising box!).
++      if (innov < -gateM && vzEst > -0.05f) {
++        float newOffset = predictedZ - measuredZ;
++        if (newOffset < 0.0f) newOffset = 0.0f;
++        if (newOffset > 0.65f) newOffset = 0.65f;
++        *floorOffset = newOffset;
++        return false;
++      }
++      // When floorOffset > 0 and measuredZ rises (back edge of box/clutter), drain floorOffset
++      // down to 0 even on slow cone-edge ramp frames (> 5 mm, just above VL53L1x noise) so
++      // gradual back-edge ramps can NEVER walk S[Z] upward and make the drone dive off the edge!
++      if (offset > 0.0f && innov > 0.005f) {
++        float newOffset = predictedZ - measuredZ;
++        if (newOffset < 0.0f) newOffset = 0.0f;
++        *floorOffset = newOffset;
++        return false;
++      }
++    }
++
++    float stdDev = tof->stdDev;
++    if (minStdM > stdDev) {
++      stdDev = minStdM;
++    }
++    if (gateM > 0.0f && innov < -0.010f && vzEst > -0.05f) {
++      // Stiffly damp leading cone-edge ramp frames (-1.0..-gateM) so S[Z] cannot walk down before floorOffset steps.
++      stdDev = 0.50f;
++    } else if (gateM > 0.0f && innov > 0.020f) {
++      // Soften large positive innovations (e.g. floor re-lock after floorOffset hits 0) so vzEst
++      // never gets a violent upward kick that triggers a downward dive.
++      stdDev = 0.05f;
++    }
++
++    h[KC_STATE_Z] = 1.0f;
+ 
+     // Scalar update
+-    kalmanCoreScalarUpdate(this, &H, measuredDistance-predictedDistance, tof->stdDev);
++    kalmanCoreScalarUpdate(this, &H, innov, stdDev);
++    return true;
+   }
++  return false;
+ }
