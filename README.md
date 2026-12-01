@@ -39,7 +39,7 @@ All defaults are backwards-compatible (`0` restores stock behavior):
 
 ---
 
-## 2. Crisp Decked Takeoff & Bad-Floor Hardening (`examples/hardened_takeoff.py`)
+## 2. Takeoff & Bad-Floor Hardening (`examples/hardened_takeoff.py`)
 
 ### Takeoff wobble
 A Crazyflie 2.1 with Flow + Multi-ranger decks hovers around `~46,000` motor thrust, whereas stock `posCtlPid.thrustBase` is `36,000` (bare drone) and `cflib`'s `MotionCommander` climbs at `0.2 m/s`. Starting 10,000 below hover makes the drone scrape on the floor for ~0.7 s while `vzKi` winds up and the velocity PID rocks pitch/roll.
